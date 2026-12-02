@@ -167,6 +167,14 @@ function looksLoggedOut(diag) {
 // chal jane par baaki chalte hi nahi.
 const FETCH_TIMEOUT = 6000;
 
+// v15 — reel-page (tier 0) ka ALAG, chhota timeout.
+// Rotating proxy kabhi-kabhi slow/dead exit IP deta hai → reel-page ka fetch
+// 6s tak atak kar poora TIER_BUDGET kha jaata tha → retry chalta hi nahi tha →
+// 404 (timeout). Successful reel-page aam taur par <2s me aata hai; slow IP 5s+.
+// 3.5s par abort karne se bacha budget se retry (naya IP) chal jaata hai, jo
+// aksar fast IP par turant mil jaata hai. Env se override ho sakta hai.
+const REELPAGE_TIMEOUT = Number(process.env.IG_REELPAGE_TIMEOUT) || 3500;
+
 // Poore tier-kaam ka total budget. Har fetch ki apni seema hai, par jab har
 // tier girta hai to woh seemayein jud kar 8-9 second bana deti hain. Vercel
 // ka function usse thoda hi upar katta hai, aur user ke liye 8 second wait
@@ -191,7 +199,7 @@ const RECENT_SUCCESS_MS = 5 * 60 * 1000;
 
 // v12 — kaunsa build live hai, ye debug/failure response me dikhta hai. Deploy
 // verify karne ke liye (bahar se v10/v11/v12 ka farak warna dikhta nahi tha).
-const BUILD = 'v14';
+const BUILD = 'v15';
 
 // v12 — UNCERTAIN 404 ka chhota cache.
 // Confident 404 (AGE_RESTRICTED / REEL_NOT_FOUND, verdict se) 10 min cache safe
@@ -1286,7 +1294,7 @@ export default async function handler(req, res) {
     if (attempt > 1 && timeLeft() < MIN_TIER_MS) break;
     const label = attempt === 1 ? 'reel-page' : `reel-page#${attempt}`;
     try {
-      const r = await fromReelPage(shortcode);
+      const r = await fromReelPage(shortcode, REELPAGE_TIMEOUT);
       const { ok, data: d, ...diag } = r;
       const { sample, htmlLength, ...safeDiag } = diag;
       attempts.push({ tier: label, ok, ...(debug ? diag : safeDiag) });
@@ -1325,7 +1333,7 @@ export default async function handler(req, res) {
 
   if (!data && shareToken && !ageGate() && timeLeft() >= MIN_TIER_MS) {
     try {
-      const r = await fromReelPage(shortcode, FETCH_TIMEOUT, shareToken);
+      const r = await fromReelPage(shortcode, REELPAGE_TIMEOUT, shareToken);
       const { ok, data: d, ...diag } = r;
       const { sample, htmlLength, ...safeDiag } = diag;
       attempts.push({ tier: `reel-page+${shareToken.name}`, ok, ...(debug ? diag : safeDiag) });
