@@ -173,7 +173,11 @@ const FETCH_TIMEOUT = 6000;
 // 404 (timeout). Successful reel-page aam taur par <2s me aata hai; slow IP 5s+.
 // 3.5s par abort karne se bacha budget se retry (naya IP) chal jaata hai, jo
 // aksar fast IP par turant mil jaata hai. Env se override ho sakta hai.
-const REELPAGE_TIMEOUT = Number(process.env.IG_REELPAGE_TIMEOUT) || 3500;
+// v16 — 2.5s rakha (pehle 3.5s tha) taaki 7s budget me POORE 3 tries fit ho
+// jaayein (3 fresh proxy IP). 3.5s par sirf 2 try fit hote the, aur agar dono
+// IP slow mil jayein to 404. Successful reel-page aam taur par <1s, kabhi ~2s;
+// 2.5s unhe allow karta hai, slow IP (3s+) jaldi abort ho kar naye IP par jaata.
+const REELPAGE_TIMEOUT = Number(process.env.IG_REELPAGE_TIMEOUT) || 2500;
 
 // Poore tier-kaam ka total budget. Har fetch ki apni seema hai, par jab har
 // tier girta hai to woh seemayein jud kar 8-9 second bana deti hain. Vercel
@@ -199,7 +203,7 @@ const RECENT_SUCCESS_MS = 5 * 60 * 1000;
 
 // v12 — kaunsa build live hai, ye debug/failure response me dikhta hai. Deploy
 // verify karne ke liye (bahar se v10/v11/v12 ka farak warna dikhta nahi tha).
-const BUILD = 'v15';
+const BUILD = 'v16';
 
 // v12 — UNCERTAIN 404 ka chhota cache.
 // Confident 404 (AGE_RESTRICTED / REEL_NOT_FOUND, verdict se) 10 min cache safe
@@ -347,7 +351,7 @@ function firstMatch(text, patterns) {
 /** fetch ki asli wajah — `TypeError: fetch failed` ke peeche kya hai */
 function causeOf(e) {
   const c = e?.cause;
-  if (!c) return e?.name === 'TimeoutError' ? `no response within ${FETCH_TIMEOUT}ms` : undefined;
+  if (!c) return e?.name === 'TimeoutError' ? 'no response in time (fetch timed out)' : undefined;
   return [c.code, c.message].filter(Boolean).join(' — ') || String(c);
 }
 
@@ -1399,8 +1403,11 @@ export default async function handler(req, res) {
     return null;
   };
 
-  // reel-page gira — ab cookies lao aur baaki tier chalao
-  if (!data && !stopForAge()) {
+  // reel-page gira — ab cookies lao aur baaki tier chalao.
+  // v16 — budget guard: agar reel-page ke retries ne saara budget kha liya, to
+  // yahan getJar (homepage, 6s tak) chala kar function ko 10s se upar MAT jaane
+  // do. Budget khatam ho to seedha diagnose par jao.
+  if (!data && !stopForAge() && timeLeft() >= MIN_TIER_MS) {
     try {
       const c = await getJar();
       jar = c.jar;
