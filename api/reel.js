@@ -167,6 +167,18 @@ function looksLoggedOut(diag) {
 // chal jane par baaki chalte hi nahi.
 const FETCH_TIMEOUT = 6000;
 
+// v15 — reel-page (tier 0) ka ALAG, chhota timeout.
+// Rotating proxy kabhi-kabhi slow/dead exit IP deta hai → reel-page ka fetch
+// 6s tak atak kar poora TIER_BUDGET kha jaata tha → retry chalta hi nahi tha →
+// 404 (timeout). Successful reel-page aam taur par <2s me aata hai; slow IP 5s+.
+// 3.5s par abort karne se bacha budget se retry (naya IP) chal jaata hai, jo
+// aksar fast IP par turant mil jaata hai. Env se override ho sakta hai.
+// v16 — 2.5s rakha (pehle 3.5s tha) taaki 7s budget me POORE 3 tries fit ho
+// jaayein (3 fresh proxy IP). 3.5s par sirf 2 try fit hote the, aur agar dono
+// IP slow mil jayein to 404. Successful reel-page aam taur par <1s, kabhi ~2s;
+// 2.5s unhe allow karta hai, slow IP (3s+) jaldi abort ho kar naye IP par jaata.
+const REELPAGE_TIMEOUT = Number(process.env.IG_REELPAGE_TIMEOUT) || 2500;
+
 // Poore tier-kaam ka total budget. Har fetch ki apni seema hai, par jab har
 // tier girta hai to woh seemayein jud kar 8-9 second bana deti hain. Vercel
 // ka function usse thoda hi upar katta hai, aur user ke liye 8 second wait
@@ -188,6 +200,18 @@ const MIN_TIER_MS = 1500;
 // bulata hai. Isliye ye farak seedha paise aur speed par asar daalta hai.
 let lastSuccessAt = 0;
 const RECENT_SUCCESS_MS = 5 * 60 * 1000;
+
+// v12 — kaunsa build live hai, ye debug/failure response me dikhta hai. Deploy
+// verify karne ke liye (bahar se v10/v11/v12 ka farak warna dikhta nahi tha).
+const BUILD = 'v17';
+
+// v12 — UNCERTAIN 404 ka chhota cache.
+// Confident 404 (AGE_RESTRICTED / REEL_NOT_FOUND, verdict se) 10 min cache safe
+// hai. Par jab 404 sirf control-probe/recent-success se aaya ho, to rotating
+// proxy par wo ek flagged exit IP ka FLAKE bhi ho sakta hai (normal reel). Use
+// 10 min cache karne se ek flake 10 min tak sabke liye reel tod deta tha. Isliye
+// proxy on hone par aise 404 ko sirf itni der cache karo.
+const UNCERTAIN_404_TTL = Number(process.env.IG_UNCERTAIN_404_TTL) || 60;
 
 // lastSuccessAt akela kaafi NAHI hai, aur wajah samajhna zaroori hai:
 // kaamyaab jawab CDN par cache hote hain (s-maxage), isliye woh dobara
@@ -327,7 +351,7 @@ function firstMatch(text, patterns) {
 /** fetch ki asli wajah — `TypeError: fetch failed` ke peeche kya hai */
 function causeOf(e) {
   const c = e?.cause;
-  if (!c) return e?.name === 'TimeoutError' ? `no response within ${FETCH_TIMEOUT}ms` : undefined;
+  if (!c) return e?.name === 'TimeoutError' ? 'no response in time (fetch timed out)' : undefined;
   return [c.code, c.message].filter(Boolean).join(' — ') || String(c);
 }
 
@@ -765,14 +789,19 @@ function audioFromDash(manifest) {
   return isRealMedia(url) ? url : null;
 }
 
-async function fromReelPage(shortcode, timeoutMs = FETCH_TIMEOUT, token = null) {
+// v17 — seg: 'reel' (default) ya 'share'. Naye `instagram.com/share/CODE` links
+// ke liye hum seedha us share page ko fetch karte hain; wo page bhi wahi post
+// JSON embed karta hai jo /reel/ page karta hai, isliye findMediaItem + age-gate
+// sab waise hi chal jaata hai. Share page CORS ki wajah se browser resolve nahi
+// kar sakta, isliye ye kaam yahan server par hota hai.
+async function fromReelPage(shortcode, timeoutMs = FETCH_TIMEOUT, token = null, seg = 'reel') {
   // Token wala URL bilkul waisa banate hain jaisa Instagram ka apna share
   // button deta hai — utm_source ke saath — taki request unke liye normal lage.
   const qs = token
     ? `?utm_source=ig_web_copy_link&${token.name}=${encodeURIComponent(token.value)}`
     : '';
 
-  const res = await fetch(`https://www.instagram.com/reel/${shortcode}/${qs}`, {
+  const res = await fetch(`https://www.instagram.com/${seg}/${shortcode}/${qs}`, {
     signal: AbortSignal.timeout(timeoutMs),
     redirect: 'follow',
     headers: {
@@ -1235,7 +1264,17 @@ export default async function handler(req, res) {
   const startedAt = Date.now();
   const timeLeft = () => TIER_BUDGET_MS - (Date.now() - startedAt);
 
-  const shortcode = extractShortcode(req.query.url);
+  // v17 — naya `instagram.com/share/CODE` link (jisme /p/ ya /reel/ segment nahi
+  // hota). extractShortcode ise null deta hai; tab share code nikaal kar seedha
+  // share page fetch karte hain (seg='share'). `/share/p/CODE` aur `/share/reel/
+  // CODE` pehle se extractShortcode handle kar leta hai, isliye wo yahan nahi aate.
+  let shortcode = extractShortcode(req.query.url);
+  const shareCode = shortcode
+    ? null
+    : (String(req.query.url || '').match(/instagram\.com\/share\/([A-Za-z0-9_-]{5,})(?:[\/?#]|$)/i) || [])[1];
+  const seg = shareCode ? 'share' : 'reel';
+  if (shareCode) shortcode = shareCode;
+
   if (!shortcode) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(400).json({
@@ -1259,14 +1298,36 @@ export default async function handler(req, res) {
   let cookieInfo = null;
   let jar = {};
 
-  try {
-    const r = await fromReelPage(shortcode);
-    const { ok, data: d, ...diag } = r;
-    const { sample, htmlLength, ...safeDiag } = diag;
-    attempts.push({ tier: 'reel-page', ok, ...(debug ? diag : safeDiag) });
-    if (ok) data = d;
-  } catch (e) {
-    attempts.push({ tier: 'reel-page', ok: false, reason: `${e.name}: ${e.message}`, cause: causeOf(e) });
+  // v11 — RETRY-ON-SHELL (rotating proxy ke liye).
+  // Rotating residential proxy par har request naya exit IP leti hai. Kuch exit
+  // IP Instagram ne flag kiye hote hain — unse reel-page ko khaali "app shell"
+  // milta hai (media nahi). Ek flake se pehle poora fail ho kar 404 CDN par 10
+  // min cache ho jaata tha, aur us window me sabko "could not be fetched" dikhta.
+  // Ab: shell mile to reel-page ko turant DOBARA try karo — nayi request = naya
+  // IP, jo aksar theek hota hai. Sirf jab proxy sach me 'on' ho, aur sirf shell
+  // par (age-gate ya genuine 404 par nahi — wahan retry bekaar hai).
+  const REELPAGE_TRIES = proxyState === 'on'
+    ? Math.max(1, (Number(process.env.IG_REELPAGE_RETRIES) || 2) + 1)
+    : 1;
+  for (let attempt = 1; attempt <= REELPAGE_TRIES && !data; attempt++) {
+    if (attempt > 1 && timeLeft() < MIN_TIER_MS) break;
+    const label = attempt === 1 ? 'reel-page' : `reel-page#${attempt}`;
+    try {
+      const r = await fromReelPage(shortcode, REELPAGE_TIMEOUT, null, seg);
+      const { ok, data: d, ...diag } = r;
+      const { sample, htmlLength, ...safeDiag } = diag;
+      attempts.push({ tier: label, ok, ...(debug ? diag : safeDiag) });
+      if (ok) { data = d; break; }
+      // v13 — reel-page ka KOI BHI fail rotating proxy par flake ho sakta hai:
+      // bada app-shell, chhota logged-out shell, parse-hiccup, truncated page —
+      // sab. Isliye age gate ke ALAWA har fail par naye IP se dobara try karo.
+      // (Age gate asli deewar hai, wahan naya IP bhi kaam nahi karega.)
+      if (r.ageRestricted) break;
+    } catch (e) {
+      attempts.push({ tier: label, ok: false, reason: `${e.name}: ${e.message}`, cause: causeOf(e) });
+      // network/proxy hiccup par bhi ek aur mauka — par tries khatam to ruk jao.
+      if (attempt >= REELPAGE_TRIES) break;
+    }
   }
 
   // Saaf URL gira aur user ke link me share token tha — ek baar token ke saath.
@@ -1291,7 +1352,7 @@ export default async function handler(req, res) {
 
   if (!data && shareToken && !ageGate() && timeLeft() >= MIN_TIER_MS) {
     try {
-      const r = await fromReelPage(shortcode, FETCH_TIMEOUT, shareToken);
+      const r = await fromReelPage(shortcode, REELPAGE_TIMEOUT, shareToken, seg);
       const { ok, data: d, ...diag } = r;
       const { sample, htmlLength, ...safeDiag } = diag;
       attempts.push({ tier: `reel-page+${shareToken.name}`, ok, ...(debug ? diag : safeDiag) });
@@ -1342,6 +1403,9 @@ export default async function handler(req, res) {
             tier: '(session healed)', ok: false,
             reason: 'session looked dead (logout_reason) — disabling it for this instance and retrying tiers without it',
           });
+          // v14 — saaf alarm: session mar gayi. Vercel logs me "SESSION_DEAD"
+          // search karke turant pata chalega ki nayi IG_SESSIONID chahiye.
+          console.warn(`SESSION_DEAD heal ${shortcode} tier=${name} — logout_reason seen; session disabled for this instance, retrying anonymously`);
           return await runTiers(); // ab bina session ke, sirf ek baar
         }
       } catch (e) {
@@ -1354,8 +1418,14 @@ export default async function handler(req, res) {
     return null;
   };
 
-  // reel-page gira — ab cookies lao aur baaki tier chalao
-  if (!data && !stopForAge()) {
+  // reel-page gira — ab cookies lao aur baaki tier chalao.
+  // v16 — budget guard: agar reel-page ke retries ne saara budget kha liya, to
+  // yahan getJar (homepage, 6s tak) chala kar function ko 10s se upar MAT jaane
+  // do. Budget khatam ho to seedha diagnose par jao.
+  // v17 — share link par session tier (web/mobile api) MAT chalao: wo
+  // shortcodeToMediaId(share-code) se galat media id banate hain, jo kisi AUR
+  // post ka data laa sakta hai. Share link ke liye sirf share-page tier sahi hai.
+  if (!data && !stopForAge() && seg !== 'share' && timeLeft() >= MIN_TIER_MS) {
     try {
       const c = await getJar();
       jar = c.jar;
@@ -1390,7 +1460,7 @@ export default async function handler(req, res) {
       return res.status(200).json({
         ...addDownloadLinks(data), cookies: cookieInfo, attempts,
         tookMs: Date.now() - startedAt,
-        proxy: proxyState, sessionHealed: sessionDisabled,
+        proxy: proxyState, sessionHealed: sessionDisabled, build: BUILD,
       });
     }
     const ttl = cacheSeconds(data);
@@ -1439,9 +1509,28 @@ export default async function handler(req, res) {
   if (debug) {
     res.setHeader('Cache-Control', 'no-store');
   } else if (reelFault) {
-    res.setHeader('Cache-Control', 'public, s-maxage=600, max-age=0');
+    // verdict.reelFault = pakka reel ki galti (age/deleted) -> 10 min safe.
+    // warna ye health-check se laga 404 hai (uncertain). Rotating proxy par
+    // reel-page aur control-probe alag exit IP se jaate hain, to ek flagged IP
+    // ka flake yahan galat 404 bana sakta hai. Isliye proxy on ho to sirf thodi
+    // der cache, warna normal reel ka transient 404 sabke liye 10 min chipak jaata.
+    const ttl = verdict.reelFault ? 600 : (proxyState === 'on' ? UNCERTAIN_404_TTL : 600);
+    res.setHeader('Cache-Control', `public, s-maxage=${ttl}, max-age=0`);
   } else {
     res.setHeader('Cache-Control', 'no-store');
+  }
+
+  // v14 — FAILURE-REASON LOGGING (open item #3). Har fail par ek greppable line,
+  // taaki Vercel logs me pata chale kaunsa karan haavi hai (age/private/session/
+  // rate-limit). Success CDN-cache hote hain isliye logs me nahi dikhte — ye
+  // sirf failures par chalta hai, noise kam.
+  const httpStatus = reelFault ? 404 : 502;
+  const blame = reelFault ? (verdict.reelFault ? 'verdict' : how) : 'our-side';
+  const sessState = SESSIONID ? (sessionDisabled ? 'healed' : 'on') : 'off';
+  console.log(`REEL_FAIL ${verdict.code} ${shortcode} ${httpStatus} ${Date.now() - startedAt}ms blamedOn=${blame} proxy=${proxyState} session=${sessState}`);
+  // Session mar gayi (self-heal off tha) — alag alarm taaki turant replace ho.
+  if (verdict.code === 'SESSION_KILLED' || verdict.code === 'SESSION_REJECTED') {
+    console.warn(`SESSION_DEAD ${verdict.code} ${shortcode} — replace IG_SESSIONID (account logged out / rejected)`);
   }
 
   return res.status( reelFault ? 404 : 502 ).json({
@@ -1460,6 +1549,7 @@ export default async function handler(req, res) {
     hadSessionId: Boolean(SESSIONID),
     sessionHealed: sessionDisabled,
     proxy: proxyState,
+    build: BUILD,
     cookies: cookieInfo,
     attempts,
   });
